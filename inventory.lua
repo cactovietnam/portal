@@ -3,8 +3,10 @@
 if not game:IsLoaded() then game.Loaded:Wait() end
 task.wait(15)
 
-local WEBHOOK = "DAN_LINK_WEBHOOK_VAO_DAY"
-local ACCOUNT = game:GetService("Players").LocalPlayer.Name -- phải trùng tên ở dòng "User :"
+local env = getgenv and getgenv() or {}
+local WEBHOOK = env.WEBHOOK or ""
+assert(WEBHOOK:find("^https://"), "Chua dat getgenv().WEBHOOK")
+local ACCOUNT = env.ACCOUNT or game:GetService("Players").LocalPlayer.Name -- phải trùng tên ở dòng "User :"
 local INTERVAL = 120 -- giây
 
 local HttpService = game:GetService("HttpService")
