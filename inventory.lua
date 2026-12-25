@@ -27,6 +27,8 @@ end
 local names = {
     portal_item__skypiea = "Sky Portal",
     portal_item__shibuya = "Shibuya Portal",
+    portal_item__arena_challenge = "Zombified Boss Portal",
+    portal_summer2_secret = "Explosion Mage's Portal",
 }
 local function nameOf(id)
     if names[id] then return names[id] end
