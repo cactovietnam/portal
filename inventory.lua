@@ -14,18 +14,23 @@ local function alive() return env.HUB_RUN == RUN end
 local HttpService = game:GetService("HttpService")
 local send = request or http_request or (syn and syn.request)
 assert(send and getgc, "Executor không hỗ trợ request/getgc")
-local ACCOUNT = env.ACCOUNT or game:GetService("Players").LocalPlayer.Name
+local PLAYER = game:GetService("Players").LocalPlayer
+local ACCOUNT = env.ACCOUNT or PLAYER.Name
+-- mỗi tài khoản một bộ file riêng, để 2 tab trên 1 máy không đè lên nhau
+local ID = tostring(PLAYER.UserId or ACCOUNT)
+local LAST_INV = "inventory_last_" .. ID .. ".txt"
+local LAST_TD = "takedown_last_" .. ID .. ".txt"
 
-local function post(title, description)
+local function post(title, description, color)
     local res = send({
         Url = WEBHOOK, Method = "POST", Headers = { ["Content-Type"] = "application/json" },
-        Body = HttpService:JSONEncode({ embeds = { { title = title, description = description } } }),
+        Body = HttpService:JSONEncode({ embeds = { { title = title, description = description, color = color } } }),
     })
     return res and res.StatusCode < 300, res and res.StatusCode
 end
 
 -- ---------- CẤU HÌNH ----------
-local CONFIG = "unit_swap.json"
+local CONFIG = "unit_swap_" .. ID .. ".json"
 local config = { on = false, auto = true, target = { "0", "0", "0", "0", "0", "0" } }
 if isfile and isfile(CONFIG) then
     local ok, saved = pcall(HttpService.JSONDecode, HttpService, readfile(CONFIG))
@@ -45,17 +50,24 @@ local names = {
     portal_item__arena_challenge = "Zombified Boss Portal",
     portal_summer2_secret = "Explosion Mage's Portal",
 }
+local defs -- bảng định nghĩa unit/vật phẩm đã tìm thấy
 local function nameOf(id)
     if names[id] then return names[id] end
+    local d = defs and rawget(defs, id)
+    if type(d) == "table" and type(rawget(d, "name")) == "string" then
+        names[id] = d.name
+        return d.name
+    end
     for _, t in ipairs(getgc(true)) do
         if type(t) == "table" then
             local def = rawget(t, id)
             if type(def) == "table" and type(rawget(def, "name")) == "string" then
-                names[id] = def.name
+                names[id], defs = def.name, t
                 return def.name
             end
         end
     end
+    names[id] = id -- không tìm thấy thì dùng mã, khỏi quét lại
     return id
 end
 
@@ -296,7 +308,7 @@ local function report(mode)
     ui.portalList(lines)
 
     local current = ACCOUNT .. "\n" .. table.concat(lines, "\n")
-    local saved = isfile and isfile("inventory_last.txt") and readfile("inventory_last.txt")
+    local saved = isfile and isfile(LAST_INV) and readfile(LAST_INV)
     if mode ~= "send" then
         if current == (saved or lastSent) then
             return true, "Đã gửi rồi, không có gì mới (" .. read .. " portal)" .. (sentAt and " • gửi lúc " .. sentAt or "")
@@ -312,8 +324,49 @@ local function report(mode)
         "User : ||" .. ACCOUNT .. "||\n" .. (#lines > 0 and table.concat(lines, "\n") or "Không có portal"))
     if not ok then return false, "Gửi lỗi, mã " .. tostring(code) end
     lastSent, sentAt = current, os.date("%H:%M:%S")
-    if writefile then writefile("inventory_last.txt", current) end
+    if writefile then writefile(LAST_INV, current) end
     return true, "Đã gửi " .. read .. " portal lúc " .. sentAt
+end
+
+-- ---------- TAKEDOWN (cho lệnh /takedown của bot) ----------
+local tdAt = 0
+local function reportTakedowns(force)
+    if not force and os.clock() < tdAt then return end
+    local units = getUnits()
+    if not units then return end
+    local list = {}
+    for _, u in pairs(units) do
+        local td = tonumber(u.total_takedowns)
+        if td and td > 0 then table.insert(list, { id = u.unit_id, td = td, slot = u.equipped_slot }) end
+    end
+    local lines = {}
+    for _, u in ipairs(list) do
+        table.insert(lines, nameOf(u.id):gsub("|", "/") .. " | " .. u.td .. (u.slot and (" | " .. u.slot) or ""))
+    end
+    table.sort(lines)
+    local current = table.concat(lines, "\n")
+    local saved = isfile and isfile(LAST_TD) and readfile(LAST_TD)
+    tdAt = os.clock() + 300 -- tối đa 5 phút một lần
+    if #lines == 0 or (not force and current == saved) then return end
+
+    local parts, chunk = {}, ""
+    for _, line in ipairs(lines) do
+        if #chunk + #line > 3500 then table.insert(parts, chunk) chunk = "" end
+        chunk = chunk .. line .. "\n"
+    end
+    table.insert(parts, chunk)
+    local batch = os.time()
+    for i, part in ipairs(parts) do
+        local ok, code = post("UNIT TAKEDOWN", "User : ||" .. ACCOUNT .. "||\nLô " .. batch .. " " .. i .. "/" .. #parts .. "\n" .. part)
+        if not ok then
+            warn("[takedown] gửi lỗi, mã " .. tostring(code))
+            tdAt = os.clock() + 30
+            return
+        end
+        task.wait(1)
+    end
+    if writefile then writefile(LAST_TD, current) end
+    print("[takedown] đã gửi " .. #lines .. " unit")
 end
 
 local function portalLoop()
@@ -325,9 +378,14 @@ local function portalLoop()
             local ran, ok, msg = pcall(report, mode)
             if not ran then ok, msg = false, "Lỗi: " .. tostring(ok) end
             status("portal", msg)
+            if mode == "send" then pcall(reportTakedowns, true) end
             local delay = 60
             if not ok then delay = 10 elseif msg:find("kiểm tra lại") then delay = 15 end
             nextRun = os.clock() + delay
+        end
+        if config.auto then
+            local ran, e = pcall(reportTakedowns, false)
+            if not ran then warn("[takedown] lỗi: " .. tostring(e)) end
         end
         task.wait(0.5)
     end
@@ -355,79 +413,63 @@ local function nextUnit(units, current, target)
     return best
 end
 
+-- có bản kho unit nào đã ghi nhận unit này đang trang bị chưa (xét cả mọi bản trong bộ nhớ)
 local function isEquipped(uuid)
     collection = nil
-    for _, u in pairs(getUnits() or {}) do
-        if u.uuid == uuid then return u.equipped_slot ~= nil end
-    end
-    return false
-end
-
-local function swap(slot, current, new)
-    status("swap", "Slot " .. slot .. ": đang đổi...")
-    unequipRemote:InvokeServer(current.uuid)
-    task.wait(1.5)
-    equipRemote:InvokeServer(new.uuid)
-    task.wait(1.5)
-    if isEquipped(new.uuid) then
-        status("swap", "Slot " .. slot .. ": đã đổi sang con " .. takedowns(new) .. " takedown")
-        local ok = post("ĐỔI UNIT", "User : ||" .. ACCOUNT .. "||\nSlot " .. slot .. " • " .. nameOf(new.unit_id)
-            .. "\nCon cũ đủ mốc: " .. takedowns(current) .. " takedown\nCon mới: " .. takedowns(new) .. " takedown")
-        if not ok then warn("[swap] gửi webhook lỗi") end
-    else
-        if not isEquipped(current.uuid) then equipRemote:InvokeServer(current.uuid) end
-        blocked[slot] = os.clock() + 60
-        status("swap", "Slot " .. slot .. ": đổi không được (đang trong trận?), thử lại sau")
-    end
-end
-
-local reported = {} -- mỗi con hết hàng chỉ báo một lần
-local function tick(force)
-    local units = getUnits()
-    if not units then return status("swap", "Game chưa tải kho unit") end
-    local note, job
-    for slot = 1, 6 do
-        local u = inSlot(units, slot)
-        local target = tonumber(config.target[slot]) or 0
-        if not u then
-            ui.row(slot, "Trống", "", 0)
-        else
-            ui.row(slot, nameOf(u.unit_id), takedowns(u) .. (target > 0 and (" / " .. target) or ""),
-                target > 0 and math.min(1, takedowns(u) / target) or 0)
-            if not job and (config.on or force) and target > 0 and takedowns(u) >= target
-                and (force or os.clock() >= (blocked[slot] or 0)) then
-                local new = nextUnit(units, u, target)
-                if new then
-                    job = { slot, u, new }
-                else
-                    note = "Slot " .. slot .. ": đủ mốc, hết con cùng loại chưa đủ"
-                    if not reported[u.uuid] then
-                        reported[u.uuid] = true
-                        post("ĐỔI UNIT", "User : ||" .. ACCOUNT .. "||\n" .. note .. " (" .. nameOf(u.unit_id) .. ")")
-                    end
+    for _, t in ipairs(getgc(true)) do
+        if type(t) == "table" and rawget(t, "equipped_units") then
+            local units = rawget(t, "owned_units")
+            if type(units) == "table" then
+                for _, u in pairs(units) do
+                    if type(u) == "table" and u.uuid == uuid and u.equipped_slot then return true end
                 end
             end
         end
     end
-    if job then return swap(job[1], job[2], job[3]) end
-    status("swap", note or (config.on and "Đang theo dõi" or "Đang tắt tự đổi"))
+    return false
 end
 
-local function swapLoop()
-    local remotes = game:GetService("ReplicatedStorage"):WaitForChild("endpoints"):WaitForChild("client_to_server")
-    equipRemote, unequipRemote = remotes:WaitForChild("equip_unit"), remotes:WaitForChild("unequip_unit")
-    while alive() do
-        local force = forceSwap
-        forceSwap = false
-        local ok, e = pcall(tick, force)
-        if not ok then status("swap", "Lỗi: " .. tostring(e)) end
-        for _ = 1, 20 do
-            if forceSwap or not alive() then break end
-            task.wait(0.5)
-        end
+-- gọi lệnh của game và giữ lại câu trả lời để biết vì sao bị từ chối
+local function call(remote, uuid)
+    local result = { pcall(remote.InvokeServer, remote, uuid) }
+    local ok = table.remove(result, 1)
+    local encoded, text = pcall(HttpService.JSONEncode, HttpService, result)
+    return (ok and "" or "LỖI ") .. (encoded and text or tostring(result[1]))
+end
+
+local COLOR_OK, COLOR_WARN, COLOR_ERR = 0x2ECC71, 0xFFA500, 0xE74C3C
+local failed = {} -- mỗi slot chỉ gửi báo lỗi một lần
+
+-- nhớ đội hình lần trước (kể cả sau khi vào lại game) để báo khi slot đổi con
+local TEAM = "team_" .. ID .. ".json"
+local team = {}
+if isfile and isfile(TEAM) then
+    local ok, saved = pcall(HttpService.JSONDecode, HttpService, readfile(TEAM))
+    if ok and type(saved) == "table" then team = saved end
+end
+
+local function announce(slot, u)
+    local key = tostring(slot)
+    local old = team[key]
+    if old and old.uuid == u.uuid then return end
+    local new = { uuid = u.uuid, name = nameOf(u.unit_id), td = takedowns(u) }
+    if old then
+        local ok = post("✅ ĐÃ ĐỔI UNIT", "User : ||" .. ACCOUNT .. "||\n**Slot " .. slot .. "**\nCũ: " .. old.name
+            .. " (" .. old.td .. " takedown)\nMới: " .. new.name .. " (" .. new.td .. " takedown)", COLOR_OK)
+        if not ok then return end -- gửi lỗi thì lượt sau gửi lại
     end
+    team[key] = new
+    if writefile then writefile(TEAM, HttpService:JSONEncode(team)) end
 end
-
-print("[hub] đã chạy cho " .. ACCOUNT)
-task.spawn(portalLoop)
-task.spawn(swapLoop)
+local function swap(slot, current, new)
+    status("swap", "Slot " .. slot .. ": đang đổi...")
+    local off = call(unequipRemote, current.uuid)
+    task.wait(1.5)
+    local on = call(equipRemote, new.uuid)
+    local done = false
+    for _ = 1, 5 do
+        task.wait(1)
+        done = isEquipped(new.uuid)
+        if done then break end
+    end
+    local header = "User : ||" ..
